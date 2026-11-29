@@ -59,8 +59,10 @@ class CopModel:
         self,
         supply_temperature: int = 35,
         curve: Optional[Sequence[CurvePoint]] = None,
+        source: Optional[str] = None,
     ) -> None:
         self.supply_temperature = supply_temperature
+        self._source_override = source
         self.points: Sequence[CurvePoint] = sorted(
             curve if curve is not None else DEFAULT_CURVES[supply_temperature],
             key=lambda p: p[0],
@@ -91,4 +93,6 @@ class CopModel:
 
     @property
     def source(self) -> str:
+        if self._source_override:
+            return self._source_override
         return f"REMKO WKF 70 NEO compact, aanvoertemperatuur {self.supply_temperature} °C (EN 14511)"

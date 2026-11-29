@@ -177,7 +177,7 @@ DEFAULT_PEAK_MIN_RATIO = 1.0
 # Versie van het piekplan in de statusfile. Een plan van vóór de
 # vergrendeling van begonnen pieken, de dagindeling, de daggemiddelde-toets of
 # de volledige dagdekking is niet betrouwbaar en wordt genegeerd.
-PEAK_CACHE_VERSION = 5
+PEAK_CACHE_VERSION = 6  # COP-realisatie i.p.v. catalogus: oude piekplannen vervallen
 DEFAULT_MIN_PEAK_GAP_HOURS = 4.0
 
 
@@ -278,6 +278,10 @@ def heating_cfg(cfg: dict) -> dict:
         "peak_min_ratio": float(
             hc.get("peak_min_ratio", DEFAULT_PEAK_MIN_RATIO)
         ),
+        # Gemeten COP i.p.v. catalogus-COP bij het corrigeren van prijzen.
+        "use_realized_cop": bool(hc.get("use_realized_cop", True)),
+        "realized_cop_curve": hc.get("realized_cop_curve"),
+        "realized_cop_factor": hc.get("realized_cop_factor"),
     }
 
 
@@ -1279,17 +1283,95 @@ def execute(
 # Data (prijzen + voorspelling)
 # --------------------------------------------------------------------------- #
 
-def heating_cop_model(hp: dict) -> cop_mod.CopModel:
-    """COP-model voor de ruimteverwarming (aanvoer = heatpump.supply_temperature)."""
+def _normalize_cop_curve(raw) -> Optional[List[Tuple[float, float]]]:
+    """Zet een COP-curve om naar [(buitentemp °C, COP), ...].
+
+    Accepteert `[[temp, cop], ...]`, `{temp: cop}` en
+    `[{"temp": temp, "cop": cop}, ...]`. Ongeldige punten vallen weg;
+    dubbele temperaturen worden gemiddeld.
+    """
+    if raw is None:
+        return None
+    items = raw.items() if isinstance(raw, dict) else raw
+    by_temp: dict = {}
+    for item in items:
+        if isinstance(item, dict):
+            temp = item.get("temp", item.get("outside_temp", item.get("t")))
+            cop = item.get("cop", item.get("value"))
+        else:
+            try:
+                temp, cop = item
+            except (TypeError, ValueError):
+                continue
+        try:
+            temp = float(temp)
+            cop = float(cop)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(temp) or not math.isfinite(cop) or cop <= 0:
+            continue
+        by_temp.setdefault(temp, []).append(cop)
+    curve = [
+        (temp, sum(values) / len(values))
+        for temp, values in sorted(by_temp.items())
+    ]
+    return curve if len(curve) >= 2 else None
+
+
+def heating_cop_model(hp: dict, ccfg: Optional[dict] = None) -> cop_mod.CopModel:
+    """COP-model voor de ruimteverwarming.
+
+    Standaard: REMKO EN 14511-curve. Met `use_realized_cop` (default true)
+    en `realized_cop_curve` in `mqtt.heating_comfort` wordt de gemeten
+    buitentemperatuur/COP-curve gebruikt. `realized_cop_factor` schaalt de
+    cataloguscurve als er geen gemeten curve is.
+    """
     supply = int(hp.get("supply_temperature", 35))
     curves = {
         35: hp.get("cop_curve_w35"),
         45: hp.get("cop_curve_w45"),
         55: hp.get("cop_curve_w55"),
     }
-    curve = hp.get(f"cop_curve_w{supply}") or curves.get(supply)
+    spec_curve = hp.get(f"cop_curve_w{supply}") or curves.get(supply)
+    if spec_curve is None:
+        spec_curve = cop_mod.DEFAULT_CURVES.get(supply)
+
+    hc = ccfg or {}
+    use_realized = bool(hc.get("use_realized_cop", True))
+
+    if use_realized:
+        realized = _normalize_cop_curve(
+            hc.get("realized_cop_curve") or hp.get("realized_cop_curve")
+        )
+        if realized:
+            source = (
+                "Gemeten COP-curve (buitentemp → COP; referentie-aanvoer "
+                f"{supply} °C; {len(realized)} meetpunten)"
+            )
+            return cop_mod.CopModel(
+                supply_temperature=supply, curve=realized, source=source
+            )
+
+        raw_factor = hc.get("realized_cop_factor")
+        if raw_factor is not None:
+            try:
+                factor = float(raw_factor)
+            except (TypeError, ValueError):
+                factor = None
+            if factor is not None and math.isfinite(factor) and factor > 0:
+                scaled = _normalize_cop_curve(spec_curve)
+                if scaled:
+                    return cop_mod.CopModel(
+                        supply_temperature=supply,
+                        curve=[(temp, cop * factor) for temp, cop in scaled],
+                        source=(
+                            "REMKO EN 14511 "
+                            f"(aanvoer {supply} °C) × {factor:g} gemeten correctie"
+                        ),
+                    )
+
     try:
-        return cop_mod.CopModel(supply_temperature=supply, curve=curve)
+        return cop_mod.CopModel(supply_temperature=supply, curve=spec_curve)
     except KeyError:
         return cop_mod.CopModel(supply_temperature=supply)
 
@@ -1300,8 +1382,9 @@ def build_rows(cfg: dict) -> Tuple[List[dict], int, str]:
     fc = cfg.get("forecast") or {}
     hp = cfg.get("heatpump") or {}
     prices_cfg = cfg.get("prices") or {}
+    hc_cfg = (cfg.get("mqtt") or {}).get("heating_comfort") or {}
 
-    model = heating_cop_model(hp)
+    model = heating_cop_model(hp, hc_cfg)
     forecast = metno.fetch_hourly_forecast(
         lat=loc["lat"],
         lon=loc["lon"],
@@ -1320,7 +1403,8 @@ def build_rows(cfg: dict) -> Tuple[List[dict], int, str]:
     tax = float(adj.get("fixed_tax_per_kwh", 0.0))
     slots = [(dt, price * (1.0 + vat / 100.0) + tax) for dt, price in pr["slots"]]
     rows = build_corrected_rows(slots, temps_by_hour, model)
-    return rows, int(pr["granularity_min"]), str(pr["source"])
+    source = f"{pr['source']} | COP-model: {model.source}"
+    return rows, int(pr["granularity_min"]), source
 
 
 # --------------------------------------------------------------------------- #

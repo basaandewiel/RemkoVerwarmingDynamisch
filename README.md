@@ -664,6 +664,14 @@ Een blok telt alleen als piek wanneer de gemiddelde gecorrigeerde prijs
 deze toets zou de dagquota (`peak_blocks_per_day`) op rustige dagen een tweede,
 goedkoop blok als "piek" opdringen — met onnodige standby tot gevolg.
 
+De gecorrigeerde prijs is `stroomprijs / COP`. Standaard komt de COP uit de
+EN 14511-curve in `heatpump.cop_curve_w*`. Met `use_realized_cop: true` en
+`realized_cop_curve` in `mqtt.heating_comfort` gebruik je in plaats daarvan de
+gemeten COP per buitentemperatuur. Die meetpunten komen bijvoorbeeld uit
+`ha_cop.py`, dat Home Assistant-energietellers omzet naar COP per temperatuur.
+Zo verschuiven pieken naar de werkelijk dure uren van jóuw systeem, niet naar
+de laboratorium-uren van de brochure.
+
 Begonnen pieken worden **vergrendeld**: een prijsverversing kan het einde niet
 opschuiven. De planning is **per kalenderdag**, zodat na de avondpiek ook de
 ochtendpiek van morgen in beeld blijft en een venster van gisteravond na
@@ -723,6 +731,9 @@ waarde (`last_sent_setpoint` in `supply`-stand, `last_sent_main_mode` in
 | `peak_blocks_per_day` | `2` | maximaal aantal piekblokken per kalenderdag. |
 | `min_peak_gap_hours` | `4.0` | minimale tussenruimte tussen piekblokken. |
 | `peak_min_ratio` | `1.0` | een blok is pas piek als de gemiddelde gecorrigeerde prijs ≥ dit deel van het daggemiddelde; `0` schakelt de toets uit. |
+| `use_realized_cop` | `true` | gebruik gemeten COP i.p.v. catalogus-COP bij `prijs / COP`; `false` = EN 14511-curve. |
+| `realized_cop_curve` | – | gemeten punten `[[buitentemp °C, COP], ...]`, bijvoorbeeld `[[-7, 1.96], [1, 3.02], [7, 3.08]]`. Buiten het meetbereik wordt geklemd. |
+| `realized_cop_factor` | – | alternatief: vermenigvuldig de cataloguscurve met deze factor, als er geen gemeten curve is. |
 | `horizon_hours` | `24` | hoe ver vooruit wordt gepland (laadblokken/coast); piekblokken beslaan alle kalenderdagen met prijsdata. |
 | `max_outdoor_for_heating_c` | `15` | boven deze buitentemperatuur geen blokken: dan verwarmt een vloerverwarmingshuis doorgaans niet. |
 | `interval_minutes` | `5` | herberekeninterval in `--watch`. |
