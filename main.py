@@ -482,6 +482,72 @@ def build_advice(cfg: dict, args, now: datetime) -> dict:
     }
 
 
+def plot_room_heating(result: dict, path: str) -> str:
+    """Sla ruimteverwarming-grafiek op: tijd vs. buitentemp, prijs, gecorrigeerde prijs."""
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import matplotlib.dates as mdates
+    except ImportError as exc:
+        raise RuntimeError(
+            "matplotlib ontbreekt; installeer met: python3 -m pip install matplotlib"
+        ) from exc
+
+    rows = result.get("rows") or []
+    if not rows:
+        raise RuntimeError("geen ruimteverwarming-rijen om te plotten")
+
+    times = [r["dt_local"] for r in rows]
+    temps = [r["temp"] for r in rows]
+    prices = [r["price"] for r in rows]
+    corrected = [r["corrected"] for r in rows]
+
+    fig, ax_temp = plt.subplots(figsize=(12, 5))
+    ax_price = ax_temp.twinx()
+
+    l1, = ax_temp.plot(times, temps, color="#d62728", linewidth=1.8, label="Buitentemp (°C)")
+    l2, = ax_price.plot(times, prices, color="#1f77b4", linewidth=1.5, label="Prijs (€/kWh)")
+    l3, = ax_price.plot(
+        times,
+        corrected,
+        color="#2ca02c",
+        linewidth=1.8,
+        label="Gecorrigeerde prijs (€/kWh warmte)",
+    )
+
+    best = result.get("best")
+    if best:
+        ax_temp.axvspan(best["start"], best["end"], color="#2ca02c", alpha=0.12, label="_best")
+        ax_temp.axvline(best["start"], color="#2ca02c", alpha=0.35, linewidth=1)
+        ax_temp.axvline(best["end"], color="#2ca02c", alpha=0.35, linewidth=1)
+
+    ax_temp.set_xlabel("Tijd")
+    ax_temp.set_ylabel("Buitentemperatuur (°C)", color="#d62728")
+    ax_price.set_ylabel("€/kWh", color="#1f77b4")
+    ax_temp.tick_params(axis="y", labelcolor="#d62728")
+    ax_price.tick_params(axis="y", labelcolor="#1f77b4")
+    ax_temp.grid(True, alpha=0.25)
+    ax_temp.xaxis.set_major_formatter(mdates.DateFormatter("%a %d-%m %H:%M", tz=times[0].tzinfo))
+    fig.autofmt_xdate()
+
+    loc = result.get("location", {})
+    hp = result.get("heatpump", {})
+    title = f"Ruimteverwarming — {loc.get('name', 'onbekend')} — aanvoer {hp.get('supply_temperature_c', '?')} °C"
+    ax_temp.set_title(title)
+    ax_temp.legend([l1, l2, l3], [l.get_label() for l in [l1, l2, l3]], loc="upper left")
+    fig.tight_layout()
+
+    out_path = os.path.abspath(path)
+    out_dir = os.path.dirname(out_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    return out_path
+
+
 def render_human(result: dict) -> str:
     loc = result["location"]
     hp = result["heatpump"]
@@ -756,6 +822,12 @@ def main(argv: List[str] | None = None) -> int:
         default=None,
         help="ISO-tijdstip voor 'nu' (handig voor testen, bv. 2026-09-17T21:00:00+02:00)",
     )
+    ap.add_argument(
+        "--plot",
+        default=None,
+        metavar="PATH",
+        help="Sla ruimteverwarming-grafiek op als PNG (tijd vs. temp, kWh-prijs, gecorrigeerde kWh-prijs)",
+    )
     args = ap.parse_args(argv)
 
     cfg: dict = {}
@@ -774,15 +846,21 @@ def main(argv: List[str] | None = None) -> int:
             payloads.update(mqtt_payloads_dhw(result))
             mqtt_ok = mqtt_out.publish(cfg["mqtt"], payloads)
 
+        plot_path = plot_room_heating(result, args.plot) if args.plot else None
+
         if args.json:
             out = to_serializable(result)
             out["mqtt"] = {"published": mqtt_ok}
+            if plot_path:
+                out["plot"] = plot_path
             print(json.dumps(out, ensure_ascii=False, indent=2))
         else:
             print(render_human(result))
             print("")
             status_mqtt = "gepubliceerd" if mqtt_ok else "niet beschikbaar (paho-mqtt ontbreekt of uitgeschakeld)"
             print(f"MQTT: {status_mqtt}")
+            if plot_path:
+                print(f"Grafiek: {plot_path}")
         return 0
     except Exception as exc:  # noqa: BLE001 — CLI moet een nette foutmelding geven
         print(f"FOUT: {exc}", file=sys.stderr)
