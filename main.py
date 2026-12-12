@@ -87,6 +87,22 @@ def _append_best_block(
             )
 
 
+def _append_peak_blocks(lines: List[str], peaks: List[dict]) -> None:
+    lines.append("")
+    lines.append("PIEKUREN RUIMTEVERWARMING (zelfde logica als remko-heating-comfort):")
+    lines.append("-" * 64)
+    if not peaks:
+        lines.append("  Geen piekblokken gevonden.")
+        return
+    for b in peaks:
+        lines.append(
+            f"  {fmt_dt(b['start'])} – {fmt_dt(b['end'])}  "
+            f"→ {nl(b['mean_corrected'], 4)} €/kWh warmte  "
+            f"(prijs {nl(b['mean_price'], 3)} €/kWh, COP {nl(b['mean_cop'], 2)}, "
+            f"buiten {nl(b['mean_temp'], 1)} °C)"
+        )
+
+
 def _trim_state_to(state: dict, moment: datetime) -> dict:
     """Kopie van de state zonder boosts die op `moment` al buiten het
     rollende 24-uursvenster vallen — voor het advies-plan na het bereiken
@@ -314,10 +330,21 @@ def build_advice(cfg: dict, args, now: datetime) -> dict:
         raise ValueError(
             f"onbekende aanvoertemperatuur {supply} °C (kies 35, 45 of 55)"
         )
+    hc_cfg = (cfg.get("mqtt") or {}).get("heating_comfort") or {}
     try:
-        model = cop_mod.CopModel(supply_temperature=supply, curve=curves[supply])
-    except KeyError:
-        model = cop_mod.CopModel(supply_temperature=supply)
+        from heating_comfort import heating_cop_model as _heating_cop_model
+
+        model = _heating_cop_model(hp, hc_cfg)
+        # CLI --supply-temperature overschrijft config-aanvoer; herbouw dan met die aanvoer.
+        if int(hp.get("supply_temperature", 35)) != int(supply):
+            override_cfg = dict(hc_cfg)
+            override_hp = dict(hp, supply_temperature=supply)
+            model = _heating_cop_model(override_hp, override_cfg)
+    except Exception:
+        try:
+            model = cop_mod.CopModel(supply_temperature=supply, curve=curves[supply])
+        except KeyError:
+            model = cop_mod.CopModel(supply_temperature=supply)
 
     # 1b) SWW-model: sanitair warm water met eigen aanvoertemperatuur (bv. 53 °C)
     dhw_cfg = hp.get("dhw") or {}
@@ -404,6 +431,19 @@ def build_advice(cfg: dict, args, now: datetime) -> dict:
         else []
     )
 
+    # 5c) Zelfde piekberekening als remko-heating-comfort.service
+    try:
+        from heating_comfort import heating_cfg as _heating_cfg, plan_peak_blocks as _plan_peak_blocks
+        hc_cfg = _heating_cfg(cfg)
+        peak_blocks = _plan_peak_blocks(
+            rows,
+            granularity_min=pr["granularity_min"],
+            now=now,
+            ccfg=hc_cfg,
+        )
+    except Exception:
+        peak_blocks = []
+
     # 5c) SWW-boost-plan: de gespreide opwarmmomenten die de booster uitstuurt.
     dhw_plan: List[dict] = []
     dhw_boosts_per_day: Optional[int] = None
@@ -455,6 +495,7 @@ def build_advice(cfg: dict, args, now: datetime) -> dict:
         "rows": rows,
         "blocks": blocks,
         "best": blocks[0] if blocks else None,
+        "heating_peaks": peak_blocks,
         "dhw": {
             "enabled": dhw_enabled,
             "temperature_c": dhw_model.supply_temperature if dhw_model else None,
@@ -483,7 +524,7 @@ def build_advice(cfg: dict, args, now: datetime) -> dict:
 
 
 def plot_room_heating(result: dict, path: str) -> str:
-    """Sla ruimteverwarming-grafiek op: tijd vs. buitentemp, prijs, gecorrigeerde prijs."""
+    """Sla ruimteverwarming-grafiek op: tarief, gecorrigeerd tarief, buitentemp, piekuren."""
     try:
         import matplotlib
 
@@ -504,39 +545,76 @@ def plot_room_heating(result: dict, path: str) -> str:
     prices = [r["price"] for r in rows]
     corrected = [r["corrected"] for r in rows]
 
-    fig, ax_temp = plt.subplots(figsize=(12, 5))
-    ax_price = ax_temp.twinx()
+    fig, ax = plt.subplots(figsize=(13, 5.5))
+    ax_temp = ax.twinx()
 
-    l1, = ax_temp.plot(times, temps, color="#d62728", linewidth=1.8, label="Buitentemp (°C)")
-    l2, = ax_price.plot(times, prices, color="#1f77b4", linewidth=1.5, label="Prijs (€/kWh)")
-    l3, = ax_price.plot(
+    l1, = ax.plot(times, prices, color="#1f77b4", linewidth=1.5, label="Stroomtarief (€/kWh)")
+    l2, = ax.plot(
         times,
         corrected,
-        color="#2ca02c",
+        color="#d62728",
         linewidth=1.8,
-        label="Gecorrigeerde prijs (€/kWh warmte)",
+        label="Gecorrigeerd tarief (€/kWh warmte = prijs/COP)",
+    )
+    l_temp, = ax_temp.plot(
+        times,
+        temps,
+        color="#7f7f7f",
+        linewidth=1.2,
+        linestyle="--",
+        label="Buitentemperatuur (°C)",
     )
 
-    best = result.get("best")
-    if best:
-        ax_temp.axvspan(best["start"], best["end"], color="#2ca02c", alpha=0.12, label="_best")
-        ax_temp.axvline(best["start"], color="#2ca02c", alpha=0.35, linewidth=1)
-        ax_temp.axvline(best["end"], color="#2ca02c", alpha=0.35, linewidth=1)
+    # Piekuren (zelfde berekening als heating_comfort peak_avoid)
+    peaks = result.get("heating_peaks") or []
+    peak_handle = None
+    for i, b in enumerate(peaks):
+        peak_handle = ax.axvspan(
+            b["start"], b["end"], color="#ffb3b3", alpha=0.35,
+            label="Piekuren (berekend)" if i == 0 else "_peak",
+        )
+        mid = b["start"] + (b["end"] - b["start"]) / 2
+        ymax = max(max(prices), max(corrected))
+        ax.text(
+            mid,
+            ymax * 0.98,
+            "PIEK",
+            ha="center",
+            va="top",
+            fontsize=8,
+            color="#a40000",
+            fontweight="bold",
+        )
 
-    ax_temp.set_xlabel("Tijd")
-    ax_temp.set_ylabel("Buitentemperatuur (°C)", color="#d62728")
-    ax_price.set_ylabel("€/kWh", color="#1f77b4")
-    ax_temp.tick_params(axis="y", labelcolor="#d62728")
-    ax_price.tick_params(axis="y", labelcolor="#1f77b4")
-    ax_temp.grid(True, alpha=0.25)
-    ax_temp.xaxis.set_major_formatter(mdates.DateFormatter("%a %d-%m %H:%M", tz=times[0].tzinfo))
+    best = result.get("best")
+    best_handle = None
+    if best:
+        best_handle = ax.axvspan(
+            best["start"], best["end"], color="#2ca02c", alpha=0.10,
+            label="Goedkoopste blok",
+        )
+
+    ax.set_xlabel("Tijd")
+    ax.set_ylabel("€/kWh")
+    ax_temp.set_ylabel("Buitentemperatuur (°C)")
+    ax.grid(True, alpha=0.25)
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%a %d-%m %H:%M", tz=times[0].tzinfo))
     fig.autofmt_xdate()
 
     loc = result.get("location", {})
     hp = result.get("heatpump", {})
-    title = f"Ruimteverwarming — {loc.get('name', 'onbekend')} — aanvoer {hp.get('supply_temperature_c', '?')} °C"
-    ax_temp.set_title(title)
-    ax_temp.legend([l1, l2, l3], [l.get_label() for l in [l1, l2, l3]], loc="upper left")
+    title = (
+        f"Ruimteverwarming — {loc.get('name', 'onbekend')} — "
+        f"aanvoer {hp.get('supply_temperature_c', '?')} °C"
+    )
+    ax.set_title(title)
+
+    handles = [l1, l2, l_temp]
+    if peak_handle:
+        handles.append(peak_handle)
+    if best_handle:
+        handles.append(best_handle)
+    ax.legend(handles, [h.get_label() for h in handles], loc="upper left")
     fig.tight_layout()
 
     out_path = os.path.abspath(path)
@@ -587,6 +665,7 @@ def render_human(result: dict) -> str:
         result["blocks"],
         "BESTE BLOK VAN 3 UUR (ruimteverwarming, op gecorrigeerde prijs):",
     )
+    _append_peak_blocks(lines, result.get("heating_peaks") or [])
 
     if dhw and dhw.get("rows"):
         lines.append("")
@@ -757,6 +836,17 @@ def to_serializable(result: dict) -> dict:
         for b in result["blocks"]
     ]
     out["best"] = out["blocks"][0] if out["blocks"] else None
+    out["heating_peaks"] = [
+        {
+            "start": b["start"].isoformat(),
+            "end": b["end"].isoformat(),
+            "mean_price_eur_per_kwh": b.get("mean_price"),
+            "mean_temp_c": b.get("mean_temp"),
+            "mean_cop": b.get("mean_cop"),
+            "mean_corrected_eur_per_kwh_heat": b.get("mean_corrected"),
+        }
+        for b in (result.get("heating_peaks") or [])
+    ]
 
     dhw = result.get("dhw")
     if dhw:
