@@ -734,10 +734,7 @@ def build_rows(cfg: dict) -> Tuple[List[dict], int, str]:
     days_ahead = int(prices_cfg.get("days_ahead", DEFAULT_PRICE_DAYS_AHEAD))
     pr, _used = app._fetch_prices_with_fallback(prices_cfg, loc, days_ahead)
 
-    adj = prices_cfg.get("price_adjustments") or {}
-    vat = float(adj.get("vat_pct", 0.0))
-    tax = float(adj.get("fixed_tax_per_kwh", 0.0))
-    slots = [(dt, price * (1.0 + vat / 100.0) + tax) for dt, price in pr["slots"]]
+    slots, _adj = app.apply_price_adjustments(pr["slots"], prices_cfg)
 
     rows = build_corrected_rows(slots, temps_by_hour, model)
     return rows, int(pr.get("granularity_min", 15)), pr.get("source", "")

@@ -43,8 +43,9 @@
       "incl_btw": true
     },
     "price_adjustments": {
-      "vat_pct": 0.0,
-      "fixed_tax_per_kwh": 0.12
+      "inkoopvergoeding_per_kwh": 0.0,
+      "belasting_per_kwh": 0.12,
+      "addedtax_percentage": 0.0
     }
   },
   "mqtt": {

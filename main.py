@@ -241,6 +241,49 @@ def _dhw_boost_plan(
     )
 
 
+def price_adjustments(prices_cfg: dict) -> dict:
+    """Normaliseer prijsopslagen. Nieuwe formule:
+    prijs = (marktprijs + inkoopvergoeding + belasting) * (1 + addedtax_percentage/100)
+    Ondersteunt oude keys (vat_pct, fixed_tax_per_kwh) voor backward compat."""
+    adj = (prices_cfg or {}).get("price_adjustments") or {}
+    return {
+        "inkoopvergoeding_per_kwh": float(
+            adj.get("inkoopvergoeding_per_kwh", adj.get("purchase_fee_per_kwh", 0.0))
+        ),
+        "belasting_per_kwh": float(
+            adj.get("belasting_per_kwh", adj.get("fixed_tax_per_kwh", 0.0))
+        ),
+        "addedtax_percentage": float(
+            adj.get("addedtax_percentage", adj.get("btw_percentage", adj.get("vat_pct", 0.0)))
+        ),
+    }
+
+
+def adjusted_price_per_kwh(market_price: float, prices_cfg: dict) -> float:
+    a = price_adjustments(prices_cfg)
+    tax_pct = a["addedtax_percentage"]
+    tax_factor = (1.0 + tax_pct / 100.0) if tax_pct > 1 else (1.0 + tax_pct)
+    return (market_price + a["inkoopvergoeding_per_kwh"] + a["belasting_per_kwh"]) * tax_factor
+
+
+def apply_price_adjustments(slots, prices_cfg: dict):
+    """Pas prijsopslagen toe op [(dt, marktprijs), ...]. Geeft (slots, adjustments)."""
+    a = price_adjustments(prices_cfg)
+    adjusted = [(dt, adjusted_price_per_kwh(price, prices_cfg)) for dt, price in slots]
+    return adjusted, a
+
+
+def format_price_adjustments(a: dict) -> str:
+    parts = []
+    if a["inkoopvergoeding_per_kwh"]:
+        parts.append(f"inkoop {a['inkoopvergoeding_per_kwh']:g} €/kWh")
+    if a["belasting_per_kwh"]:
+        parts.append(f"belasting {a['belasting_per_kwh']:g} €/kWh")
+    if a["addedtax_percentage"]:
+        parts.append(f"btw {a['addedtax_percentage']:g}%")
+    return ", ".join(parts) if parts else "geen opslagen"
+
+
 def _fetch_prices_with_fallback(
     prices_cfg: dict, loc: dict, days_ahead: int
 ) -> Tuple[dict, str]:
@@ -377,15 +420,9 @@ def build_advice(cfg: dict, args, now: datetime) -> dict:
     days_ahead = int(prices_cfg.get("days_ahead", 3))
     pr, used = _fetch_prices_with_fallback(prices_cfg, loc, days_ahead)
 
-    # optionele correcties op de kWh-prijs (bv. btw en/of vaste belasting)
-    adj = prices_cfg.get("price_adjustments") or {}
-    vat = float(adj.get("vat_pct", 0.0))
-    tax = float(adj.get("fixed_tax_per_kwh", 0.0))
-    if vat or tax:
-        pr["slots"] = [
-            (dt, price * (1.0 + vat / 100.0) + tax) for dt, price in pr["slots"]
-        ]
-        pr["source"] += f" (+btw {vat:g}%, vaste belasting {tax:g} €/kWh)"
+    pr["slots"], adj = apply_price_adjustments(pr["slots"], prices_cfg)
+    adj_label = format_price_adjustments(adj)
+    pr["source"] += f" (+{adj_label})"
 
     # 4) corrigeren per slot
     rows = build_corrected_rows(pr["slots"], temps_by_hour, model)
@@ -524,7 +561,11 @@ def build_advice(cfg: dict, args, now: datetime) -> dict:
 
 
 def plot_room_heating(result: dict, path: str) -> str:
-    """Sla ruimteverwarming-grafiek op: tarief, gecorrigeerd tarief, buitentemp, piekuren."""
+    """Sla ruimteverwarming-grafiek op. .html = interactief; anders PNG."""
+    out_path = os.path.abspath(path)
+    if out_path.lower().endswith((".html", ".htm")):
+        return plot_room_heating_html(result, out_path)
+
     try:
         import matplotlib
 
@@ -565,7 +606,38 @@ def plot_room_heating(result: dict, path: str) -> str:
         label="Buitentemperatuur (°C)",
     )
 
-    # Piekuren (zelfde berekening als heating_comfort peak_avoid)
+    hover = ax.annotate(
+        "",
+        xy=(0, 0),
+        xytext=(12, 12),
+        textcoords="offset points",
+        bbox=dict(boxstyle="round", fc="white", alpha=0.9),
+        arrowprops=dict(arrowstyle="->", color="#444"),
+    )
+    hover.set_visible(False)
+
+    def _on_move(event):
+        if event.inaxes not in (ax, ax_temp) or event.xdata is None:
+            if hover.get_visible():
+                hover.set_visible(False)
+                fig.canvas.draw_idle()
+            return
+        x = mdates.num2date(event.xdata, tz=times[0].tzinfo)
+        idx = min(range(len(times)), key=lambda i: abs((times[i] - x).total_seconds()))
+        t = times[idx]
+        txt = (
+            f"{t.strftime('%a %d-%m %H:%M')}\n"
+            f"Stroomtarief: {prices[idx]:.3f} €/kWh\n"
+            f"Gecorrigeerd: {corrected[idx]:.3f} €/kWh warmte\n"
+            f"Buitentemp: {temps[idx]:.1f} °C"
+        )
+        hover.xy = (mdates.date2num(t), corrected[idx])
+        hover.set_text(txt)
+        hover.set_visible(True)
+        fig.canvas.draw_idle()
+
+    fig.canvas.mpl_connect("motion_notify_event", _on_move)
+
     peaks = result.get("heating_peaks") or []
     peak_handle = None
     for i, b in enumerate(peaks):
@@ -617,13 +689,234 @@ def plot_room_heating(result: dict, path: str) -> str:
     ax.legend(handles, [h.get_label() for h in handles], loc="upper left")
     fig.tight_layout()
 
-    out_path = os.path.abspath(path)
     out_dir = os.path.dirname(out_path)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
     fig.savefig(out_path, dpi=150)
     plt.close(fig)
     return out_path
+
+
+def plot_room_heating_html(result: dict, path: str) -> str:
+    """Schrijf interactieve HTML-grafiek (hover toont alle lijnen). Geen extra deps."""
+    rows = result.get("rows") or []
+    if not rows:
+        raise RuntimeError("geen ruimteverwarming-rijen om te plotten")
+
+    labels = [r["dt_local"].strftime("%a %d-%m %H:%M") for r in rows]
+    iso = [r["dt_local"].isoformat() for r in rows]
+    prices = [float(r["price"]) for r in rows]
+    corrected = [float(r["corrected"]) for r in rows]
+    temps = [float(r["temp"]) for r in rows]
+    cops = [float(r["cop"]) for r in rows]
+
+    def _block(b):
+        if not b:
+            return None
+        return {
+            "start": b["start"].isoformat(),
+            "end": b["end"].isoformat(),
+            "label": f"{fmt_dt(b['start'])} – {fmt_dt(b['end'])}",
+        }
+
+    peaks = [_block(b) for b in (result.get("heating_peaks") or []) if b]
+    best = _block(result.get("best"))
+    loc = result.get("location", {})
+    hp = result.get("heatpump", {})
+    title = (
+        f"Ruimteverwarming — {loc.get('name', 'onbekend')} — "
+        f"aanvoer {hp.get('supply_temperature_c', '?')} °C"
+    )
+    data = {
+        "title": title,
+        "labels": labels,
+        "iso": iso,
+        "price": prices,
+        "corrected": corrected,
+        "temp": temps,
+        "cop": cops,
+        "peaks": peaks,
+        "best": best,
+    }
+    payload = json.dumps(data, ensure_ascii=False)
+
+    html = f"""<!doctype html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{title}</title>
+  <style>
+    body {{ font: 14px/1.4 system-ui, sans-serif; margin: 16px; color: #222; }}
+    h1 {{ font-size: 18px; margin: 0 0 10px; }}
+    .wrap {{ max-width: 1400px; }}
+    #chart {{ width: 100%; height: 560px; border: 1px solid #ddd; background: #fff; cursor: crosshair; }}
+    .legend {{ margin: 8px 0; display: flex; gap: 18px; flex-wrap: wrap; }}
+    .sw {{ display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 6px; }}
+    #tip {{ margin-top: 8px; padding: 8px 10px; background: #f7f7f7; border: 1px solid #ddd; min-height: 22px; white-space: pre-line; }}
+    .muted {{ color: #666; }}
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <h1 id="title"></h1>
+  <div class="legend">
+    <span><span class="sw" style="background:#1f77b4"></span>Stroomtarief (€/kWh)</span>
+    <span><span class="sw" style="background:#d62728"></span>Gecorrigeerd tarief (€/kWh warmte = prijs/COP)</span>
+    <span><span class="sw" style="background:#7f7f7f"></span>Buitentemperatuur (°C, rechter as)</span>
+    <span><span class="sw" style="background:#ffb3b3;height:10px"></span>Piekuren</span>
+    <span><span class="sw" style="background:#b7e4b7;height:10px"></span>Goedkoopste blok</span>
+  </div>
+  <canvas id="chart"></canvas>
+  <div id="tip" class="muted">Beweeg muis over grafiek voor waarden van alle lijnen.</div>
+</div>
+<script>
+const D = {payload};
+document.getElementById('title').textContent = D.title;
+const canvas = document.getElementById('chart');
+const tip = document.getElementById('tip');
+const ctx = canvas.getContext('2d');
+
+function setup() {{
+  const dpr = window.devicePixelRatio || 1;
+  const r = canvas.getBoundingClientRect();
+  canvas.width = Math.round(r.width * dpr);
+  canvas.height = Math.round(r.height * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return {{w: r.width, h: r.height}};
+}}
+
+function minmax(arr) {{
+  let lo = Infinity, hi = -Infinity;
+  for (const v of arr) {{ if (v < lo) lo = v; if (v > hi) hi = v; }}
+  if (lo === hi) {{ lo -= 1; hi += 1; }}
+  const pad = (hi - lo) * 0.08;
+  return {{lo: lo - pad, hi: hi + pad}};
+}}
+
+function draw(hoverIdx) {{
+  const {{w, h}} = setup();
+  ctx.clearRect(0, 0, w, h);
+  const m = {{l: 62, r: 58, t: 20, b: 58}};
+  const pw = w - m.l - m.r, ph = h - m.t - m.b;
+  const n = D.labels.length;
+  const xFor = (i) => m.l + (i * pw / Math.max(1, n - 1));
+  const yLeft = minmax(D.price.concat(D.corrected));
+  const yRight = minmax(D.temp);
+  const yL = (v) => m.t + ph - (v - yLeft.lo) * ph / (yLeft.hi - yLeft.lo);
+  const yR = (v) => m.t + ph - (v - yRight.lo) * ph / (yRight.hi - yRight.lo);
+  const idxForIso = (iso) => {{
+    let best = 0, bestD = Infinity;
+    const t = Date.parse(iso);
+    for (let i=0;i<n;i++) {{ const d = Math.abs(Date.parse(D.iso[i]) - t); if (d < bestD) {{bestD=d; best=i;}} }}
+    return best;
+  }};
+
+  // peak/best shading
+  for (const b of D.peaks || []) {{
+    const i0 = idxForIso(b.start), i1 = idxForIso(b.end);
+    const x0 = xFor(i0), x1 = xFor(i1);
+    ctx.fillStyle = 'rgba(255,179,179,0.35)';
+    ctx.fillRect(x0, m.t, Math.max(1, x1-x0), ph);
+    ctx.fillStyle = '#a40000';
+    ctx.font = 'bold 11px system-ui';
+    ctx.fillText('PIEK', x0 + (x1-x0)/2 - 14, m.t + 12);
+  }}
+  if (D.best) {{
+    const i0 = idxForIso(D.best.start), i1 = idxForIso(D.best.end);
+    ctx.fillStyle = 'rgba(44,160,44,0.10)';
+    ctx.fillRect(xFor(i0), m.t, Math.max(1, xFor(i1)-xFor(i0)), ph);
+  }}
+
+  // grid + y axes
+  ctx.strokeStyle = '#e5e5e5'; ctx.lineWidth = 1;
+  ctx.fillStyle = '#555'; ctx.font = '12px system-ui';
+  for (let k=0;k<=5;k++) {{
+    const vL = yLeft.lo + (yLeft.hi-yLeft.lo)*k/5;
+    const y = yL(vL);
+    ctx.beginPath(); ctx.moveTo(m.l, y); ctx.lineTo(m.l+pw, y); ctx.stroke();
+    ctx.fillStyle = '#555'; ctx.textAlign = 'right';
+    ctx.fillText(vL.toFixed(3), m.l-6, y+4);
+    const vR = yRight.lo + (yRight.hi-yRight.lo)*k/5;
+    ctx.textAlign = 'left';
+    ctx.fillText(vR.toFixed(1), m.l+pw+6, y+4);
+  }}
+  // x labels
+  ctx.textAlign = 'center'; ctx.fillStyle = '#555';
+  const step = Math.max(1, Math.floor(n / 10));
+  for (let i=0;i<n;i+=step) {{
+    const x = xFor(i);
+    ctx.strokeStyle = '#eee';
+    ctx.beginPath(); ctx.moveTo(x, m.t); ctx.lineTo(x, m.t+ph); ctx.stroke();
+    ctx.save();
+    ctx.translate(x, m.t+ph+14);
+    ctx.rotate(-0.35);
+    ctx.fillText(D.labels[i], 0, 0);
+    ctx.restore();
+  }}
+  ctx.save(); ctx.translate(14, m.t+ph/2); ctx.rotate(-Math.PI/2); ctx.textAlign='center';
+  ctx.fillText('€/kWh', 0, 0); ctx.restore();
+  ctx.save(); ctx.translate(w-14, m.t+ph/2); ctx.rotate(Math.PI/2); ctx.textAlign='center';
+  ctx.fillText('°C buiten', 0, 0); ctx.restore();
+
+  function line(arr, color, yFn, dash) {{
+    ctx.save(); ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.setLineDash(dash||[]);
+    ctx.beginPath();
+    arr.forEach((v,i) => {{ const x=xFor(i), y=yFn(v); i?ctx.lineTo(x,y):ctx.moveTo(x,y); }});
+    ctx.stroke(); ctx.restore();
+  }}
+  line(D.price, '#1f77b4', yL, []);
+  line(D.corrected, '#d62728', yL, []);
+  line(D.temp, '#7f7f7f', yR, [6,4]);
+
+  if (hoverIdx != null && hoverIdx >= 0 && hoverIdx < n) {{
+    const x = xFor(hoverIdx);
+    ctx.strokeStyle = '#888'; ctx.lineWidth = 1; ctx.setLineDash([4,3]);
+    ctx.beginPath(); ctx.moveTo(x, m.t); ctx.lineTo(x, m.t+ph); ctx.stroke(); ctx.setLineDash([]);
+    for (const [arr,color,yFn] of [[D.price,'#1f77b4',yL],[D.corrected,'#d62728',yL],[D.temp,'#7f7f7f',yR]]) {{
+      ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x, yFn(arr[hoverIdx]), 3.5, 0, Math.PI*2); ctx.fill();
+    }}
+  }}
+}}
+
+function nearestIndex(evt) {{
+  const r = canvas.getBoundingClientRect();
+  const m = {{l: 62, r: 58}};
+  const pw = r.width - m.l - m.r;
+  const x = evt.clientX - r.left - m.l;
+  const n = D.labels.length;
+  const i = Math.round(x * (n - 1) / pw);
+  return Math.max(0, Math.min(n - 1, i));
+}}
+
+canvas.addEventListener('mousemove', (evt) => {{
+  const i = nearestIndex(evt);
+  draw(i);
+  tip.classList.remove('muted');
+  tip.textContent = D.labels[i]
+    + '\\nStroomtarief: ' + D.price[i].toFixed(3) + ' €/kWh'
+    + '\\nGecorrigeerd: ' + D.corrected[i].toFixed(3) + ' €/kWh warmte'
+    + '\\nBuitentemp: ' + D.temp[i].toFixed(1) + ' °C'
+    + '\\nCOP: ' + D.cop[i].toFixed(2);
+}});
+canvas.addEventListener('mouseleave', () => {{
+  draw(null);
+  tip.classList.add('muted');
+  tip.textContent = 'Beweeg muis over grafiek voor waarden van alle lijnen.';
+}});
+window.addEventListener('resize', () => draw(null));
+draw(null);
+</script>
+</body>
+</html>
+"""
+
+    out_dir = os.path.dirname(path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(html)
+    return path
 
 
 def render_human(result: dict) -> str:
@@ -916,7 +1209,7 @@ def main(argv: List[str] | None = None) -> int:
         "--plot",
         default=None,
         metavar="PATH",
-        help="Sla ruimteverwarming-grafiek op als PNG (tijd vs. temp, kWh-prijs, gecorrigeerde kWh-prijs)",
+        help="Sla ruimteverwarming-grafiek op (.html = interactief hover; .png = statisch)",
     )
     args = ap.parse_args(argv)
 

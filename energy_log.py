@@ -278,13 +278,7 @@ class PriceBook:
             pr, _used = app._fetch_prices_with_fallback(prices_cfg, loc, days_ahead)
         except Exception:  # noqa: BLE001 — prijzen zijn optioneel voor de logger
             return False
-        adj = prices_cfg.get("price_adjustments") or {}
-        vat = float(adj.get("vat_pct", 0.0))
-        tax = float(adj.get("fixed_tax_per_kwh", 0.0))
-        slots = [
-            (dt, price * (1.0 + vat / 100.0) + tax)
-            for dt, price in pr["slots"]
-        ]
+        slots, _adj = app.apply_price_adjustments(pr["slots"], prices_cfg)
         self._slots = sorted(slots)
         self._dts = [dt for dt, _ in self._slots]
         self.source = pr.get("source", "")

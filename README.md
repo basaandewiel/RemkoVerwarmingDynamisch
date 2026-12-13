@@ -82,8 +82,9 @@ zonder API-key; `config.json` staat in `.gitignore`):
 | `prices.entsoe.in_domain` / `out_domain` | Biedingszone; NL = `10YNL----------L`. |
 | `prices.entsoe.cache_ttl_seconds` | Houdt de opgehaalde day-ahead prijzen per dag op schijf (default 3600 s). Prijzen veranderen hooguit 1×/dag, dus een watcher hoeft niet bij elke wake de API te bevragen — scheelt aanzienlijk op een trage/overbelaste DNS-server. Bij een API-storing wordt deze cache (ook als hij ouder is dan de TTL) als terugvaloptie gebruikt. |
 | `prices.energyzero.*` | Gebruikt als `source` of `fallback_source` `energyzero` is (gratis, zonder key, maar uurprijzen). |
-| `prices.price_adjustments.vat_pct` | Btw-percentage op de groothandelsprijs (bv. `21`). Constante factor, verandert de blokkeuze niet. |
-| `prices.price_adjustments.fixed_tax_per_kwh` | Vaste belasting per kWh (bv. energiebelasting €/kWh). **Verandert de blokkeuze wel** (want `(prijs + belasting)/COP`). Standaard 0,12 €/kWh in de config. |
+| `prices.price_adjustments.inkoopvergoeding_per_kwh` | Inkoopvergoeding leverancier (€/kWh), opgeteld bij marktprijs. |
+| `prices.price_adjustments.belasting_per_kwh` | Vaste belasting per kWh (bv. energiebelasting, €/kWh). Verandert blokkeuze (`(prijs + toeslagen)/COP`). |
+| `prices.price_adjustments.addedtax_percentage` | BTW-percentage (`21` of `0.21`); toegepast als laatste: `prijs = (marktprijs + inkoopvergoeding + belasting) * (1 + addedtax_percentage)`. Oude keys `vat_pct`/`fixed_tax_per_kwh` blijven werken. |
 | `mqtt.*` | MQTT-publicatie (broker, topics). Zet `enabled` op `false` om uit te schakelen. |
 | `mqtt.control_topic` | Topic waarop het **SWW-boost-commando** wordt gepubliceerd. **Default = `topic_base` zelf** — de REMKO-gateway luistert op `V04P26/SMTID/CLIENT2HOST`, dus **niet** op een `/set`-subtopic. |
 | `mqtt.dhw_boost.enabled` | Master-schakelaar voor het boost-commando. |
