@@ -727,6 +727,7 @@ def plot_room_heating_html(result: dict, path: str) -> str:
         f"Ruimteverwarming — {loc.get('name', 'onbekend')} — "
         f"aanvoer {hp.get('supply_temperature_c', '?')} °C"
     )
+    now = result.get("generated_at")
     data = {
         "title": title,
         "labels": labels,
@@ -737,6 +738,7 @@ def plot_room_heating_html(result: dict, path: str) -> str:
         "cop": cops,
         "peaks": peaks,
         "best": best,
+        "now": now.isoformat() if now else None,
     }
     payload = json.dumps(data, ensure_ascii=False)
 
@@ -766,6 +768,7 @@ def plot_room_heating_html(result: dict, path: str) -> str:
     <span><span class="sw" style="background:#7f7f7f"></span>Buitentemperatuur (°C, rechter as)</span>
     <span><span class="sw" style="background:#ffb3b3;height:10px"></span>Piekuren</span>
     <span><span class="sw" style="background:#b7e4b7;height:10px"></span>Goedkoopste blok</span>
+    <span><span class="sw" style="background:#d40000"></span>Nu (huidige tijd)</span>
   </div>
   <canvas id="chart"></canvas>
   <div id="tip" class="muted">Beweeg muis over grafiek voor waarden van alle lijnen.</div>
@@ -826,6 +829,32 @@ function draw(hoverIdx) {{
     const i0 = idxForIso(D.best.start), i1 = idxForIso(D.best.end);
     ctx.fillStyle = 'rgba(44,160,44,0.10)';
     ctx.fillRect(xFor(i0), m.t, Math.max(1, xFor(i1)-xFor(i0)), ph);
+  }}
+
+  // huidige tijd: verticale rode lijn (geïnterpoleerd tussen slots)
+  if (D.now) {{
+    const tNow = Date.parse(D.now);
+    let xNow = null;
+    for (let i=1;i<n;i++) {{
+      const t0 = Date.parse(D.iso[i-1]), t1 = Date.parse(D.iso[i]);
+      if (t0 <= tNow && tNow <= t1 && t1 > t0) {{
+        xNow = xFor(i-1) + (xFor(i)-xFor(i-1)) * ((tNow-t0)/(t1-t0));
+        break;
+      }}
+    }}
+    if (xNow == null && n) {{
+      if (tNow < Date.parse(D.iso[0])) xNow = xFor(0);
+      else if (tNow > Date.parse(D.iso[n-1])) xNow = xFor(n-1);
+    }}
+    if (xNow != null) {{
+      ctx.save();
+      ctx.strokeStyle = '#d40000'; ctx.lineWidth = 2; ctx.setLineDash([5,3]);
+      ctx.beginPath(); ctx.moveTo(xNow, m.t); ctx.lineTo(xNow, m.t+ph); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#d40000'; ctx.font = 'bold 11px system-ui'; ctx.textAlign = 'left';
+      ctx.fillText('NU', xNow + 4, m.t + 11);
+      ctx.restore();
+    }}
   }}
 
   // grid + y axes
